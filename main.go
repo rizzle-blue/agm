@@ -1,0 +1,86 @@
+// Command agm switches a single git repository between "ask 1Password for
+// approval" and "let agents push and commit unattended".
+package main
+
+import (
+	"fmt"
+	"os"
+)
+
+const version = "0.1.0"
+
+func main() { os.Exit(run(os.Args[1:])) }
+
+func run(argv []string) int {
+	if len(argv) == 0 {
+		usage(os.Stdout)
+		return 0
+	}
+	cmd, args := argv[0], argv[1:]
+	switch cmd {
+	case "on":
+		return cmdOn(args, false)
+	case "toggle":
+		return cmdOn(args, true)
+	case "off":
+		return cmdOff(args)
+	case "arm":
+		return cmdArm(args)
+	case "disarm":
+		return cmdDisarm(args)
+	case "status", "st":
+		return cmdStatus(args)
+	case "list", "ls":
+		return cmdList(args)
+	case "setup":
+		return cmdSetup(args)
+	case "doctor", "check":
+		return cmdDoctor(args)
+	case "log":
+		return cmdLog(args)
+	case "__ssh-shim":
+		return shimSSH(args)
+	case "__sign-shim":
+		return shimSign(args)
+	case "version", "-v", "--version":
+		fmt.Println("agm " + version)
+		return 0
+	case "help", "-h", "--help":
+		usage(os.Stdout)
+		return 0
+	default:
+		// gpg.ssh.program is exec'd as one literal path, so git cannot pass
+		// "__sign-shim"; it calls us straight with the signing flags.
+		if len(argv) > 0 && argv[0] == "-Y" {
+			return shimSign(argv)
+		}
+		fmt.Fprintf(os.Stderr, "agm: unknown command %q\n\n", cmd)
+		usage(os.Stderr)
+		return 2
+	}
+}
+
+func usage(w *os.File) {
+	fmt.Fprint(w, `agm - away git mode, per repository
+
+  agm on       [-C dir] [--for 2h] [--scope account|deploy] [--sign|--unsigned]
+               [--strategy ssh|https] [--force] [--wait 2m]
+               1Password-approved switch to no-prompt commits/pushes
+  agm off      [-C dir]     restore the repo's original git config
+  agm arm      [-C dir] [--for 8h] [--force]
+               1Password-approve a window now, so "agm on" works later
+               from a terminal-only remote (Rex) with no prompt
+  agm disarm   [-C dir]     revoke that window
+  agm toggle   [-C dir]     flip on/off
+  agm status   [-C dir] [--json|--short]
+  agm list                  every repo currently in away mode
+  agm setup    [--scope account|deploy] [--no-github] [--refresh-auth]
+               [--new-key] [--wait 2m]
+               create the away key and register it with GitHub (also gated)
+  agm doctor   [-C dir] [--offline]
+  agm log      [-C dir] [-n 20]
+
+Scope: only <repo>/.git/config is touched (shared by all worktrees).
+Global git config is never modified.
+`)
+}
