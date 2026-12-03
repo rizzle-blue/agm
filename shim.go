@@ -60,23 +60,48 @@ func statePathForCwd() (string, error) {
 
 // allowAway validates state for one operation and returns a user-facing reason
 // when the operation must be refused.
-func allowAway(statePath, what string) (*State, string) {
+func allowAway(statePath, what string) (*State, *grantTerms, string) {
 	if statePath == "" {
-		return nil, "no --state given; run `agm on` in this repo"
+		return nil, nil, "no --state given; run `agm on` in this repo"
 	}
 	st, err := loadState(statePath)
 	if err != nil {
-		return nil, err.Error()
+		return nil, nil, err.Error()
 	}
 	if st == nil || st.Mode != "away" {
-		return nil, fmt.Sprintf("away mode is off for %s (%s blocked). Run `agm status`.", repoFromStatePath(statePath).Label(), what)
+		return nil, nil, fmt.Sprintf("away mode is off for %s (%s blocked). Run `agm status`.", repoFromStatePath(statePath).Label(), what)
 	}
 	now := time.Now()
 	if st.expired(now) {
-		return nil, fmt.Sprintf("away mode for %s expired %s ago (%s blocked). Run `agm off` or `agm on --for ...` to renew.",
+		return nil, nil, fmt.Sprintf("away mode for %s expired %s ago (%s blocked). Run `agm off` or `agm on --for ...` to renew.",
 			repoFromStatePath(statePath).Label(), humanDuration(-st.remaining(now)), what)
 	}
-	return st, ""
+	if st.ApprovedMethod != "grant" {
+		return st, nil, ""
+	}
+	r, err := openRepo(".")
+	if err != nil || r.StatePath() != statePath {
+		return nil, nil, "cannot resolve the grant's checkout; run `agm off` or re-arm"
+	}
+	grant, err := loadGrant(r)
+	if err != nil {
+		return nil, nil, err.Error()
+	}
+	terms, err := grant.verified(now, r)
+	if err != nil {
+		return nil, nil, fmt.Sprintf("grant no longer usable (%v); %s blocked", err, what)
+	}
+	if st.GrantID != terms.ID || st.Scope != terms.Scope || st.Strategy != terms.Strategy || st.Sign != terms.Sign ||
+		st.ExpiresAt == nil || st.ExpiresAt.After(terms.ExpiresAt) {
+		return nil, nil, "away state does not match the signed grant; run `agm on` again"
+	}
+	if key, err := deployGrantKey(st.KeyPath); err != nil || key != terms.DeployKey {
+		return nil, nil, "the signed grant's deploy key is missing or changed"
+	}
+	if !time.Now().Before(*st.ExpiresAt) {
+		return nil, nil, "away mode expired while checking the signed grant"
+	}
+	return st, &terms, ""
 }
 
 func shimError(reason string) int {
@@ -86,8 +111,16 @@ func shimError(reason string) int {
 
 func shimSSH(args []string) int {
 	statePath, rest := splitShimArgs(args)
-	if _, reason := allowAway(statePath, "ssh"); reason != "" {
+	st, terms, reason := allowAway(statePath, "ssh")
+	if reason != "" {
 		return shimError(reason)
+	}
+	if terms != nil {
+		var err error
+		rest, err = scopedGitSSHArgs(rest, st.KeyPath, terms.Repository)
+		if err != nil {
+			return shimError(err.Error())
+		}
 	}
 
 	if len(rest) == 0 {
@@ -134,8 +167,16 @@ func shimSign(args []string) int {
 	}
 
 	if isSignInvocation(rest) {
-		if _, reason := allowAway(statePath, "ssh signing"); reason != "" {
+		st, terms, reason := allowAway(statePath, "ssh signing")
+		if reason != "" {
 			return shimError(reason)
+		}
+		if terms != nil {
+			key, _ := argValue(rest, "-f")
+			namespace, _ := argValue(rest, "-n")
+			if !terms.Sign || key != st.KeyPath+".pub" || namespace != "git" {
+				return shimError("the grant does not allow this signing operation")
+			}
 		}
 		audit(repoFromStatePath(statePath), "sign", append([]string{"ssh-keygen"}, rest...))
 	}

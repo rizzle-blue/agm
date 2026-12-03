@@ -47,7 +47,7 @@ func buildPlan(o planOptions, r *Repo) ([]cfgWrite, error) {
 		}
 		plan := sshWrites(keyPath, o.statePath)
 		if o.sign {
-			plan = append(plan, signingWrites(keyPath, o.statePath)...)
+			plan = append(plan, sharedSigningWrites(keyPath)...)
 		}
 		return plan, nil
 
@@ -69,7 +69,7 @@ func buildPlan(o planOptions, r *Repo) ([]cfgWrite, error) {
 		if _, err := os.Stat(keyPath); err == nil {
 			// Signing never needs the network, so the away key keeps commits
 			// signed (and GitHub-verified) without an approval prompt.
-			plan = append(plan, signingWrites(keyPath, o.statePath)...)
+			plan = append(plan, sharedSigningWrites(keyPath)...)
 		} else {
 			plan = append(plan, cfgWrite{Key: "commit.gpgsign", Values: []string{"false"}})
 		}
@@ -87,16 +87,19 @@ func sshWrites(keyPath, statePath string) []cfgWrite {
 	return []cfgWrite{{Key: "core.sshCommand", Values: []string{cmd}}}
 }
 
-// signingWrites routes ssh signing through the away key, still via the shim so
-// an expired away mode cannot silently keep signing.
-func signingWrites(keyPath, statePath string) []cfgWrite {
+func sharedSigningWrites(keyPath string) []cfgWrite {
+	_, allowed := allowedSignersPath()
+	return signingWrites(keyPath, allowed)
+}
+
+// The shim applies the expiry to signing while still allowing verification.
+func signingWrites(keyPath, allowed string) []cfgWrite {
 	// git exec's gpg.ssh.program as a single literal path (it does not split the
 	// value like core.sshCommand), so the binary must live somewhere without
 	// spaces. buildPlan rejects spacey paths before anything is written.
 	//
 	// gpg.format and allowedSignersFile are set here so away commits verify on a
 	// machine whose global git config was never set up for ssh signing.
-	_, allowed := allowedSignersPath()
 	return []cfgWrite{
 		{Key: "gpg.format", Values: []string{"ssh"}},
 		{Key: "user.signingkey", Values: []string{keyPath + ".pub"}},
@@ -200,86 +203,109 @@ func cmdOn(args []string, toggle bool) int {
 		sign = false
 	}
 
-	keyPath, slug := g.AbsKeyPath(), ""
-	if scope == "deploy" {
-		s, _, err := r.githubSlug()
-		if err != nil {
-			errf("%v", err)
-			return 1
-		}
-		slug = s
-		keyPath = repoKeyPath(g, slug)
-		if *newKey {
-			_ = os.Remove(keyPath)
-			_ = os.Remove(keyPath + ".pub")
-		}
-	}
-
-	opts := planOptions{strategy: strat, statePath: r.StatePath(), keyPath: keyPath, sign: sign, force: *force}
-	var prePlan []cfgWrite
-	if scope == "account" {
-		// Validate before prompting: no point asking 1Password for a config that
-		// cannot be applied.
-		if prePlan, err = buildPlan(opts, r); err != nil {
-			errf("%v", err)
-			return 1
-		}
-	}
-
-	// The gate: away mode is a privilege grant, so the human must approve it in
-	// 1Password before anything is written. An agent can run `agm on`, but it
-	// cannot satisfy this prompt by itself.
-	//
-	// Exception: an unexpired grant minted earlier at the machine (`agm arm`)
-	// stands in for the prompt, which is what makes `agm on` usable from a
-	// terminal-only remote where the 1Password dialog cannot be reached.
 	var apr *Approval
-	grant, gerr := loadGrant(r)
-	if gerr != nil {
-		errf("%v", gerr)
-		return 1
-	}
-	if grant != nil {
-		if err := grant.usable(now, r.Root); err == nil {
-			apr = &Approval{
-				ApprovedWith: grant.Fingerprint,
-				ApprovedAt:   grant.GrantedAt,
-				Method:       "grant",
-				Socket:       approvalSocket(),
+	var grantID string
+	var plan []cfgWrite
+	keyPath := g.AbsKeyPath()
+	grant, grantErr := loadGrant(r)
+	if grantErr == nil && grant != nil {
+		var terms grantTerms
+		terms, grantErr = grant.verified(time.Now(), r)
+		if grantErr == nil {
+			switch {
+			case scope != terms.Scope || strat != terms.Strategy || sign != terms.Sign:
+				grantErr = errors.New("requested scope, strategy or signing does not match the grant")
+			case *forever || *newKey:
+				grantErr = errors.New("a grant cannot authorize --forever or --new-key")
+			default:
+				keyPath = repoKeyPath(g, terms.Repository)
+				key, err := deployGrantKey(keyPath)
+				if err != nil || key != terms.DeployKey {
+					errf("approved deploy key is missing or changed; re-arm after checking the key")
+					return 1
+				}
+				if strings.ContainsAny(selfPath(), " \t") {
+					errf("agm must be installed at a path without spaces")
+					return 1
+				}
+				if err := requireRegisteredGrantKey(keyPath, terms.Repository); err != nil {
+					errf("%v", err)
+					return 1
+				}
+				if expiresAt == nil && st.active(now) {
+					expiresAt = st.ExpiresAt
+				}
+				if expiresAt == nil || terms.ExpiresAt.Before(*expiresAt) {
+					expiresAt = &terms.ExpiresAt
+				}
+				if !time.Now().Before(*expiresAt) {
+					errf("approved window expired before away mode could start")
+					return 1
+				}
+				apr = &Approval{ApprovedWith: terms.fingerprint, ApprovedAt: terms.GrantedAt, Method: "grant"}
+				grantID = terms.ID
+				plan = grantSSHWrites(r.StatePath())
+				if sign {
+					writes, err := grantSigningWrites(r, keyPath)
+					if err != nil {
+						errf("%v", err)
+						return 1
+					}
+					plan = append(plan, writes...)
+				}
+				infof("%s using the SSH deploy grant for github.com/%s (valid until %s)",
+					dim("·"), terms.Repository, terms.ExpiresAt.Local().Format(time.RFC3339))
 			}
-			infof("%s armed %s: using the 1Password grant minted %s (valid until %s)",
-				dim("·"), humanDuration(grant.ExpiresAt.Sub(now)), grant.GrantedAt.Local().Format("02 Jan 15:04"),
-				grant.ExpiresAt.Local().Format("15:04"))
-		} else {
-			infof("%s grant unusable (%v)", yellow("!"), err)
 		}
+	}
+	if grantErr != nil {
+		infof("%s grant unusable (%v); fresh approval required", yellow("!"), grantErr)
 	}
 	if apr == nil {
-		apr, err = approvalGate(fmt.Sprintf("enable away mode in %s", filepath.Base(r.Root)), *wait)
+		var slug string
+		if scope == "deploy" {
+			slug, _, err = r.githubSlug()
+			if err != nil {
+				errf("%v", err)
+				return 1
+			}
+			keyPath = repoKeyPath(g, slug)
+		}
+		opts := planOptions{strategy: strat, statePath: r.StatePath(), keyPath: keyPath, sign: sign, force: *force}
+		if scope == "account" {
+			if plan, err = buildPlan(opts, r); err != nil {
+				errf("%v", err)
+				return 1
+			}
+		}
+		apr, err = approvalGate(fmt.Sprintf("enable %s/%s away mode in %s", scope, strat, filepath.Base(r.Root)), *wait)
 		if err != nil {
 			errf("%v", err)
 			return 1
 		}
-	}
-
-	if scope == "deploy" {
-		if err := ensureRepoKey(keyPath, slug); err != nil {
-			errf("%v", err)
-			return 1
-		}
-		if deployKeyWorks(keyPath) {
-			infof("%s %s already authorizes this deploy key", dim("·"), slug)
-		} else if err := deployKeyAdd(slug, keyPath+".pub", hostname()); err != nil {
-			errf("%v; nothing was changed", err)
-			return 1
-		}
-	}
-
-	plan := prePlan
-	if plan == nil {
-		if plan, err = buildPlan(opts, r); err != nil {
-			errf("%v", err)
-			return 1
+		if scope == "deploy" {
+			if *newKey {
+				for _, p := range []string{keyPath, keyPath + ".pub"} {
+					if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+						errf("%v", err)
+						return 1
+					}
+				}
+			}
+			if err := ensureRepoKey(keyPath, slug, sign); err != nil {
+				errf("%v", err)
+				return 1
+			}
+			if deployKeyWorks(keyPath) {
+				infof("%s %s already authorizes this deploy key", dim("·"), slug)
+			} else if err := deployKeyAdd(slug, keyPath+".pub", hostname()); err != nil {
+				errf("%v", err)
+				return 1
+			}
+			if plan, err = buildPlan(opts, r); err != nil {
+				errf("%v", err)
+				return 1
+			}
 		}
 	}
 
@@ -339,6 +365,7 @@ func cmdOn(args []string, toggle bool) int {
 		ApprovedAt:     &apr.ApprovedAt,
 		ApprovedWith:   apr.ApprovedWith,
 		ApprovedMethod: apr.Method,
+		GrantID:        grantID,
 		Previous:       prev,
 		Applied:        planKeys(plan),
 	}
@@ -364,8 +391,11 @@ func cmdOn(args []string, toggle bool) int {
 		infof("%s away mode expires in %s; pushes after that fail until you run %s",
 			dim("·"), humanDuration(newState.remaining(now)), bold("agm on --for ..."))
 	}
-	infof("%s agents can now %s and %s in this repo without a 1Password prompt",
-		dim("·"), "commit", "push")
+	if grantID != "" && !sign {
+		infof("%s the grant covers SSH operations only; existing commit signing is unchanged", dim("·"))
+	} else {
+		infof("%s agents can now commit and push in this repo without a 1Password prompt", dim("·"))
+	}
 	return 0
 }
 
@@ -441,8 +471,8 @@ func printStatus(r *Repo, st *State, now time.Time) {
 		state = dim("present")
 		extra = "1Password approval required"
 		if g, err := loadGrant(r); err == nil && g != nil {
-			if err := g.usable(now, r.Root); err == nil {
-				extra += fmt.Sprintf(" (armed until %s)", g.ExpiresAt.Local().Format("Mon 15:04"))
+			if t, err := g.verified(now, r); err == nil {
+				extra += fmt.Sprintf(" (armed until %s)", t.ExpiresAt.Local().Format("Mon 15:04"))
 			}
 		}
 	}

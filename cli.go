@@ -68,15 +68,9 @@ func expandHome(p string) string {
 	return p
 }
 
-// quoteArg renders a path so git's config value splitter keeps it as one argv.
+// Git passes core.sshCommand through a POSIX shell.
 func quoteArg(s string) string {
-	if s == "" {
-		return `""`
-	}
-	if !strings.ContainsAny(s, " \t\"'") {
-		return s
-	}
-	return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }
 
 // selfPathOverride lets tests point shim paths at a freshly built binary.

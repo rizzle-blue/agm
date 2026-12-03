@@ -9,11 +9,13 @@ agm off             # this repo: 1Password approval again
 agm status          # away | expired | present
 ```
 
-`agm on` itself is gated: it triggers a real 1Password signing request and writes
-nothing until you approve it. An agent can call `agm on`, but it cannot approve.
+`agm on` requires a fresh approval unless a matching, unexpired SSH deploy
+grant already authorizes it. An agent can call `agm on`, but it cannot provide
+a fresh approval.
 
-Nothing global is changed. Only `<repo>/.git/config` is written, and it is
-snapshotted first, so `agm off` restores exactly what the repo had before.
+Away mode changes repo-local Git settings. AGM snapshots them first, so
+`agm off` restores the previous settings. Key provisioning is separate from
+restoring repo settings.
 
 ## Why a second key
 
@@ -80,8 +82,8 @@ and once as *Signing Key*.
 | --- | --- |
 | `agm on [-C dir] [--for 90m\|2h\|1d] [--scope account\|deploy] [--sign\|--unsigned] [--strategy ssh\|https] [--forever] [--force] [--wait 2m]` | 1Password-gated switch to away mode |
 | `agm off [-C dir]` | restore the repo's original config |
-| `agm arm [-C dir] [--for 8h] [--force]` | pre-approve a window (1Password), for terminal-only remotes |
-| `agm disarm [-C dir]` | revoke that window |
+| `agm arm [-C dir] [--for 8h] [--sign] [--force]` | pre-approve a window (1Password), for terminal-only remotes |
+| `agm disarm [-C dir]` | revoke the saved grant and block operations under that grant |
 | `agm toggle [-C dir]` | flip |
 | `agm status [-C dir] [--json] [--short]` | `away` / `expired` / `present` |
 | `agm list` | every repo currently away |
@@ -141,43 +143,51 @@ would today.
 
 ## Working from your phone (Rex, terminal-only)
 
-A terminal-only remote can run `agm`, but it cannot reach the 1Password dialog on
-the Mac. So the approval happens once, at the desk, and is carried forward as a
-signed grant:
+Preapprove remote activation at the desk with the configured external SSH signer
+(for example, 1Password). The global Git `user.signingkey` must be the approval
+public key or the absolute path to its `.pub` file. AGM does not trust an approval
+key supplied by the grant. Changing the configured public key invalidates existing
+grants.
+
+Grant activation uses an **existing write deploy key** for one GitHub repository.
+Provision and register the key separately with fresh approval (for example, run
+`agm on --scope deploy --strategy ssh --unsigned`, then `agm off`). Grants never
+create, rotate, or register keys. Configure GitHub’s verified SSH host key in
+OpenSSH's known hosts before activating a grant. AGM checks which repository
+GitHub associates with the key; it does not verify permission to update refs. All effective fetch URLs must
+point to the same GitHub repository; fetch may use HTTPS or SSH, but push must use
+GitHub SSH. Review the displayed repository, checkout, operations, and expiry
+before approving.
 
 ```bash
-agm arm --for 8h          # at the desk: 1Password prompts once
-                          # ... leave; Rex on the iPhone:
-agm on -C repo --for 2h   # no prompt, activates inside the armed window
-agm disarm                # optional early revoke
+agm arm -C repo --for 8h --sign                           # at the desk
+agm on -C repo --scope deploy --strategy ssh --sign --for 2h   # later, remotely
+agm off -C repo                                           # keep the grant for reuse
+agm disarm -C repo                                        # revoke the grant early
 ```
 
-The grant is not a flag file: it is an SSH signature over
+Omit `--sign` when arming and use `--unsigned` when activating to leave existing
+commit signing unchanged. With `--sign`, the deploy key verifies through a signer
+file inside that checkout’s Git common directory, not through the shared verifier.
+GitHub does not automatically mark these signatures Verified.
 
-```
-v=1 / repo=<abs path> / expires=<RFC3339> / nonce=<random>
-```
-
-made by the same 1Password signer that protects commits. Consequences:
-
-- An agent can *use* the window but cannot create, extend, or move it — editing
-  the JSON expiry or copying `grant.json` to another repo fails verification.
-- The grant is per repository and stored in `.git/agm/grant.json`; `agm off`
-  keeps it so you can switch off and on again remotely.
-- `agm status` shows `(armed until Mon 15:04)` in present mode and `1P-grant` in
-  the away line, so you can see which approval path was used.
+The signature covers the checkout’s Git common directory, the normalized GitHub
+repository, the SSH deploy key, the signing choice, and a start and deadline.
+Linked worktrees share the checkout scope. Old path-only grants must be re-armed.
+Account scope, HTTPS, key rotation, and `--forever` require fresh approval.
 
 ## Expiry
 
-`--for` is enforced in the shims, not by a daemon: once the window closes, `git`
-push/commit fail with
+`agm on` with a grant can use a shorter window, but can never run past the signed
+deadline. The SSH and signing shims check the current grant and remaining window
+before starting each operation. `agm disarm` blocks new operations under that grant;
+`agm off` restores the original Git config. Neither stops an operation that already
+started, changes GitHub’s registration, or revokes the private key. Revoke the key
+on GitHub for a server-side cutoff. A process running as the same OS user can still
+read the key or change trusted local configuration; AGM is not an OS sandbox.
 
-```
-agm: away mode for <repo> expired 3m ago (ssh blocked). Run `agm off` or `agm on --for ...`
-```
-
-Renew with `agm on --for 2h` (the original config snapshot is preserved), or drop
-the limit with `agm on --forever`.
+For fresh interactive approval, `--for` still sets an optional window; an explicit
+`--forever` requires that fresh approval when a grant is present.
 
 ## Scope details
 
