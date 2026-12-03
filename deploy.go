@@ -85,9 +85,8 @@ func sortStrings(s []string) {
 	}
 }
 
-// ensureRepoKey creates this repo's deploy key if it is missing and makes sure
-// the public half is trusted locally for signature verification.
-func ensureRepoKey(keyPath, slug string) error {
+// Provisioning without away signing must leave shared verification trust alone.
+func ensureRepoKey(keyPath, slug string, sign bool) error {
 	if _, err := os.Stat(keyPath); err != nil {
 		if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
 			return err
@@ -112,6 +111,9 @@ func ensureRepoKey(keyPath, slug string) error {
 				return err
 			}
 		}
+	}
+	if !sign {
+		return nil
 	}
 	identity, allowed := allowedSignersPath()
 	return addAllowedSigner(allowed, identity, keyPath+".pub")

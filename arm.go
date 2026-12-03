@@ -2,7 +2,9 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -13,48 +15,46 @@ import (
 	"time"
 )
 
-// A Grant is a pre-authorisation minted while you are in front of the machine.
-// It carries a signature over this repo's path, so it cannot be forged, moved to
-// another repo, or extended by an agent. It exists because the 1Password prompt
-// cannot be answered over a terminal-only remote (Rex from a phone).
-//
-//	agm arm --for 8h      # at the desk: 1Password prompts, grant is written
-//	agm on  --for 2h      # from Rex: uses the grant, no prompt
-//	agm disarm            # revoke early
+const grantVersion = 2
+
 type Grant struct {
+	Payload   string `json:"payload"`
+	Signature string `json:"signature"`
+}
+
+type grantTerms struct {
 	Version     int       `json:"version"`
-	RepoRoot    string    `json:"repoRoot"`
-	Key         string    `json:"key"` // approval public key text
-	Payload     string    `json:"payload"`
-	Signature   string    `json:"signature"`
-	Fingerprint string    `json:"fingerprint"`
+	ID          string    `json:"id"`
+	Checkout    string    `json:"checkout"`
+	Repository  string    `json:"repository"`
+	Scope       string    `json:"scope"`
+	Strategy    string    `json:"strategy"`
+	DeployKey   string    `json:"deployKey"`
+	Sign        bool      `json:"sign"`
 	GrantedAt   time.Time `json:"grantedAt"`
 	ExpiresAt   time.Time `json:"expiresAt"`
+	fingerprint string
 }
 
 func grantPath(r *Repo) string { return filepath.Join(r.Dir(), "grant.json") }
 
 func loadGrant(r *Repo) (*Grant, error) {
 	b, err := os.ReadFile(grantPath(r))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
 		return nil, err
 	}
 	g := &Grant{}
 	if err := json.Unmarshal(b, g); err != nil {
-		return nil, errors.New("corrupt grant " + grantPath(r) + ": " + err.Error())
-	}
-	// Show the signed values, not the (possibly edited) JSON copies.
-	if repo, expires, err := g.signedGrant(); err == nil {
-		g.RepoRoot, g.ExpiresAt = repo, expires
+		return nil, fmt.Errorf("corrupt grant: %w", err)
 	}
 	return g, nil
 }
 
 func saveGrant(r *Repo, g *Grant) error {
-	if err := os.MkdirAll(r.Dir(), 0o700); err != nil {
+	if err := ensureDir(r.Dir()); err != nil {
 		return err
 	}
 	b, err := json.MarshalIndent(g, "", "  ")
@@ -71,56 +71,54 @@ func removeGrant(r *Repo) error {
 	return nil
 }
 
-// signedGrant reads the authoritative fields out of the signed payload. The
-// JSON copies are display-only: editing them must not extend a grant.
-func (g *Grant) signedGrant() (repo string, expires time.Time, err error) {
-	fields := map[string]string{}
-	for _, line := range strings.Split(g.Payload, "\n") {
-		k, v, ok := strings.Cut(line, "=")
-		if ok {
-			fields[k] = v
-		}
-	}
-	if fields["v"] != "1" {
-		return "", time.Time{}, fmt.Errorf("unknown grant version %q", fields["v"])
-	}
-	repo = filepath.Clean(fields["repo"])
-	if fields["repo"] == "" {
-		return "", time.Time{}, errors.New("grant has no repo")
-	}
-	expires, perr := time.Parse(time.RFC3339, fields["expires"])
-	if perr != nil {
-		return "", time.Time{}, fmt.Errorf("grant has no valid expiry: %v", perr)
-	}
-	return repo, expires, nil
+const grantDomain = "agm-grant\n"
+
+func (t grantTerms) payload() (string, error) {
+	b, err := json.Marshal(t)
+	return grantDomain + string(b), err
 }
 
-// usable reports why a grant can or cannot authorise `agm on` right now.
-func (g *Grant) usable(now time.Time, repoRoot string) error {
+// Grant readers use only the signed terms. Requiring the exact encoding also
+// rejects missing fields, duplicate keys and the old path-only format.
+func (g *Grant) verified(now time.Time, r *Repo) (grantTerms, error) {
+	var t grantTerms
 	if g == nil {
-		return errors.New("no grant")
+		return t, errors.New("no grant")
 	}
-	if err := verifySignature(strings.TrimSpace(g.Key), g.Payload, g.Signature); err != nil {
-		return fmt.Errorf("grant signature invalid: %v", err)
+	payload, ok := strings.CutPrefix(g.Payload, grantDomain)
+	if !ok || json.Unmarshal([]byte(payload), &t) != nil || t.Version != grantVersion {
+		return t, errors.New("unsupported grant format; run `agm arm` again")
 	}
-	repo, expires, err := g.signedGrant()
+	canonical, err := t.payload()
+	if err != nil || canonical != g.Payload || t.ID == "" || t.DeployKey == "" || t.Scope != "deploy" || t.Strategy != "ssh" {
+		return t, errors.New("invalid grant terms")
+	}
+	if t.GrantedAt.IsZero() || !t.ExpiresAt.After(t.GrantedAt) || now.Before(t.GrantedAt) || !now.Before(t.ExpiresAt) {
+		return t, errors.New("grant is outside its signed window")
+	}
+	key, err := trustedGrantSigner()
 	if err != nil {
-		return err
+		return t, err
 	}
-	if filepath.Clean(repoRoot) != repo {
-		return fmt.Errorf("grant belongs to %s", displayPath(repo))
+	if err := verifySignature(key, g.Payload, g.Signature); err != nil {
+		return t, fmt.Errorf("grant signature invalid for the configured approval key: %w", err)
 	}
-	if now.After(expires) {
-		return fmt.Errorf("grant expired %s ago", humanDuration(now.Sub(expires)))
+	if checkout, err := filepath.EvalSymlinks(r.CommonDir); err != nil || checkout != t.Checkout {
+		return t, errors.New("grant belongs to another checkout")
 	}
-	return nil
-}
-
-// armPayload is the exact text that gets signed. Repo path and expiry are inside
-// the signature, which is what stops an agent from repurposing or extending it.
-func armPayload(repoRoot string, expires time.Time, nonce []byte) string {
-	return fmt.Sprintf("agm-grant\nv=1\nrepo=%s\nexpires=%s\nnonce=%s\n",
-		repoRoot, expires.UTC().Format(time.RFC3339), base64.RawURLEncoding.EncodeToString(nonce))
+	if repo, err := r.grantRepository(); err != nil {
+		return t, err
+	} else if repo != t.Repository {
+		return t, fmt.Errorf("grant belongs to github.com/%s, not github.com/%s", t.Repository, repo)
+	}
+	_, body, _ := strings.Cut(key, " ")
+	keyBytes, err := base64.StdEncoding.DecodeString(body)
+	if err != nil {
+		return t, fmt.Errorf("cannot decode configured approval key: %w", err)
+	}
+	hash := sha256.Sum256(keyBytes)
+	t.fingerprint = "SHA256:" + base64.RawStdEncoding.EncodeToString(hash[:])
+	return t, nil
 }
 
 func cmdArm(args []string) int {
@@ -130,6 +128,7 @@ func cmdArm(args []string) int {
 	forDur := fs.String("for", "8h", "how long the grant stays valid, e.g. 4h, 1d")
 	wait := fs.Duration("wait", 2*time.Minute, "how long to wait for the 1Password approval (0 waits forever)")
 	force := fs.Bool("force", false, "replace an existing valid grant")
+	sign := fs.Bool("sign", false, "also approve commit signing with the repository's deploy key")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -145,72 +144,98 @@ func cmdArm(args []string) int {
 		return 2
 	}
 	now := time.Now()
-
-	if existing, err := loadGrant(r); err != nil {
-		errf("%v", err)
+	if existing, err := loadGrant(r); !*force && err != nil {
+		errf("%v; use `agm arm --force` to replace it", err)
 		return 1
 	} else if existing != nil && !*force {
-		if err := existing.usable(now, r.Root); err == nil {
-			infof("%s already armed until %s (%s left); use %s to replace it",
-				dim("·"), bold(existing.ExpiresAt.Local().Format("15:04")),
-				humanDuration(existing.ExpiresAt.Sub(now)), bold("agm arm --force"))
+		if t, err := existing.verified(now, r); err == nil {
+			infof("%s already armed until %s; use %s to replace it",
+				dim("·"), bold(t.ExpiresAt.Local().Format(time.RFC3339)), bold("agm arm --force"))
 			return 0
 		}
 	}
 
+	cfg, err := loadGlobal()
+	if err != nil {
+		errf("%v", err)
+		return 1
+	}
+	repository, err := r.grantRepository()
+	if err != nil {
+		errf("%v", err)
+		return 1
+	}
+	keyPath := repoKeyPath(cfg, repository)
+	key, err := deployGrantKey(keyPath)
+	if err != nil {
+		errf("%v", err)
+		return 1
+	}
+	checkout, err := filepath.EvalSymlinks(r.CommonDir)
+	if err != nil {
+		errf("cannot resolve checkout: %v", err)
+		return 1
+	}
 	prog, ok := signingProgram()
 	if !ok {
-		errf("arm needs an external ssh signer (e.g. 1Password's op-ssh-sign) to mint the grant")
-		errf("set gpg.ssh.program to it, or use `agm on` while you are at the machine")
+		errf("arm needs the configured external SSH signer (e.g. 1Password's op-ssh-sign)")
 		return 1
 	}
-	sock := approvalSocket()
-	pub, err := approvalKeyPub(sock, false)
+	trustedKey, err := trustedGrantSigner()
 	if err != nil {
 		errf("%v", err)
 		return 1
 	}
+	pub, err := grantSignerFile(trustedKey)
+	if err != nil {
+		errf("%v", err)
+		return 1
+	}
+	defer os.RemoveAll(filepath.Dir(pub))
 
-	expires := now.Add(d)
 	nonce := make([]byte, 16)
 	if _, err := rand.Read(nonce); err != nil {
-		errf("cannot create nonce: %v", err)
+		errf("cannot create grant ID: %v", err)
 		return 1
 	}
-	payload := armPayload(r.Root, expires, nonce)
-
-	fmt.Fprintf(os.Stderr, "agm: waiting for 1Password approval to arm %s until %s\n",
-		filepath.Base(r.Root), expires.Local().Format("Mon 15:04"))
+	t := grantTerms{
+		Version: grantVersion, ID: hex.EncodeToString(nonce), Checkout: checkout,
+		Repository: repository, Scope: "deploy", Strategy: "ssh", DeployKey: key, Sign: *sign,
+		GrantedAt: now.UTC(), ExpiresAt: now.Add(d).UTC(),
+	}
+	payload, err := t.payload()
+	if err != nil {
+		errf("cannot encode grant: %v", err)
+		return 1
+	}
+	operations := "fetch and push"
+	if t.Sign {
+		operations = "fetch, push, and commit signing"
+	}
+	fmt.Fprintf(os.Stderr, "agm: waiting for 1Password approval: github.com/%s in %s; SSH deploy key; %s; expires %s\n",
+		repository, r.Label(), operations, t.ExpiresAt.Local().Format(time.RFC3339))
 	sig, err := signPayload(prog, pub, payload, *wait)
 	if err != nil {
-		errf("%v; nothing was written", err)
+		errf("%v; no grant was written", err)
 		return 1
 	}
-	keyText := strings.TrimSpace(readOrEmpty(pub))
-	if err := verifySignature(keyText, payload, sig); err != nil {
-		errf("grant signature did not verify: %v; nothing was written", err)
+	grant := &Grant{Payload: payload, Signature: sig}
+	verified, err := grant.verified(time.Now(), r)
+	if err != nil {
+		errf("%v; no grant was written", err)
 		return 1
 	}
-
-	g := &Grant{
-		Version:     stateVersion,
-		RepoRoot:    r.Root,
-		Key:         keyText,
-		Payload:     payload,
-		Signature:   sig,
-		Fingerprint: fingerprint(pub),
-		GrantedAt:   now,
-		ExpiresAt:   expires,
-	}
-	if err := saveGrant(r, g); err != nil {
+	if err := saveGrant(r, grant); err != nil {
 		errf("%v", err)
 		return 1
 	}
-	infof("%s %s armed until %s (%s), approved with %s",
-		green("✓"), bold(filepath.Base(r.Root)),
-		bold(expires.Local().Format("Mon 15:04")), humanDuration(d), g.Fingerprint)
-	infof("%s within that window %s works over a terminal-only remote (Rex) with no 1Password prompt",
-		dim("·"), bold("agm on"))
+	infof("%s github.com/%s armed until %s, approved with %s",
+		green("✓"), repository, bold(t.ExpiresAt.Local().Format(time.RFC3339)), verified.fingerprint)
+	activate := "agm on --scope deploy --strategy ssh --unsigned"
+	if t.Sign {
+		activate = "agm on --scope deploy --strategy ssh --sign"
+	}
+	infof("%s in this checkout, use %s before the deadline", dim("·"), bold(activate))
 	return 0
 }
 
@@ -226,19 +251,10 @@ func cmdDisarm(args []string) int {
 		errf("%v", err)
 		return 1
 	}
-	g, err := loadGrant(r)
-	if err != nil {
-		errf("%v", err)
-		return 1
-	}
-	if g == nil {
-		infof("%s %s is not armed", dim("·"), bold(filepath.Base(r.Root)))
-		return 0
-	}
 	if err := removeGrant(r); err != nil {
 		errf("%v", err)
 		return 1
 	}
-	infof("%s grant revoked; %s will need 1Password again", green("●"), bold("agm on"))
+	infof("%s %s is disarmed; a stored grant no longer authorizes away mode", green("●"), bold(filepath.Base(r.Root)))
 	return 0
 }

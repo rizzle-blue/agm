@@ -67,10 +67,10 @@ func usage(w *os.File) {
                [--strategy ssh|https] [--force] [--wait 2m]
                1Password-approved switch to no-prompt commits/pushes
   agm off      [-C dir]     restore the repo's original git config
-  agm arm      [-C dir] [--for 8h] [--force]
-               1Password-approve a window now, so "agm on" works later
-               from a terminal-only remote (Rex) with no prompt
-  agm disarm   [-C dir]     revoke that window
+  agm arm      [-C dir] [--for 8h] [--sign] [--force]
+               1Password-approve a bounded window for one GitHub SSH deploy
+               key, with optional commit signing, for later remote activation
+  agm disarm   [-C dir]     revoke stored approval and block its shims
   agm toggle   [-C dir]     flip on/off
   agm status   [-C dir] [--json|--short]
   agm list                  every repo currently in away mode

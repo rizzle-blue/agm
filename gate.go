@@ -144,7 +144,7 @@ func verifySignature(keyText, payload, sig string) error {
 	verify := exec.Command("ssh-keygen", "-Y", "verify", "-f", allowed, "-I", approvalIdentity, "-n", approvalNamespace, "-s", sigPath)
 	verify.Stdin = strings.NewReader(payload)
 	out, err := verify.CombinedOutput()
-	if !strings.Contains(string(out), "Good") {
+	if err != nil {
 		return fmt.Errorf("signature does not verify (%s)", firstLine(string(out), err))
 	}
 	return nil

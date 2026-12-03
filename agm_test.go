@@ -1,12 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -659,7 +659,7 @@ func TestApprovalGateSignsThroughProgram(t *testing.T) {
 	}
 	for k, v := range map[string]string{
 		"gpg.ssh.program": signer,
-		"user.signingkey": keyPath,
+		"user.signingkey": keyPath + ".pub",
 		"gpg.format":      "ssh",
 	} {
 		if out, err := gitEnv(t, home, "config", "--global", k, v); err != nil {
@@ -888,7 +888,7 @@ func TestDeployScopeFailsClosedWhenGitHubRefuses(t *testing.T) {
 
 // configureTestSigner installs a 1Password-like signer (an external program that
 // signs with a known key) into the sandbox's global git config.
-func configureTestSigner(t *testing.T, home string) string {
+func configureTestSigner(t *testing.T, home string) {
 	t.Helper()
 	binDir := filepath.Join(home, "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
@@ -905,181 +905,301 @@ func configureTestSigner(t *testing.T, home string) string {
 	}
 	for k, v := range map[string]string{
 		"gpg.ssh.program": signer,
-		"user.signingkey": keyPath,
+		"user.signingkey": keyPath + ".pub",
 		"gpg.format":      "ssh",
 	} {
 		if out, err := gitEnv(t, home, "config", "--global", k, v); err != nil {
 			t.Fatalf("%s: %v %s", k, err, out)
 		}
 	}
-	return keyPath
 }
 
-// TestArmThenOnWithoutPrompt is the Rex scenario: approval happens at the desk,
-// activation happens later from a terminal-only remote.
-func TestArmThenOnWithoutPrompt(t *testing.T) {
+func grantFixture(t *testing.T, more ...string) (*Repo, *Grant) {
+	t.Helper()
 	home := sandbox(t)
-	dir := initRepo(t)
 	configureTestSigner(t, home)
-	if code := cmdSetup([]string{"--no-github", "--no-verify"}); code != 0 {
-		t.Fatal("setup failed")
+	dir := initRepo(t)
+	checkout := filepath.Join(filepath.Dir(dir), "Team's workspace")
+	if err := os.Rename(dir, checkout); err != nil {
+		t.Fatal(err)
 	}
-
-	if code := cmdArm([]string{"-C", dir, "--for", "4h"}); code != 0 {
+	dir = checkout
+	for _, args := range [][]string{
+		{"remote", "add", "origin", "https://github.com/acme/app.git"},
+		{"remote", "set-url", "--push", "origin", "git@github.com:acme/app.git"},
+		{"clone", "--bare", dir, filepath.Join(home, "remote.git")},
+	} {
+		if out, err := gitEnv(t, dir, args...); err != nil {
+			t.Fatal(out, err)
+		}
+	}
+	key := defaultGlobal().RepoKeyPath("acme/app")
+	if err := os.MkdirAll(filepath.Dir(key), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key).CombinedOutput(); err != nil {
+		t.Fatal(string(out), err)
+	}
+	bin := filepath.Join(home, "bin")
+	// Only the GitHub boundary is local: real Git runs both the SSH client
+	// protocol side and receive-pack, without sending traffic or changing refs.
+	ssh := `#!/bin/sh
+case " $* " in
+  *" -T git@github.com ")
+    echo "Hi ${AGM_TEST_KEY_OWNER:-acme/app}! You've successfully authenticated, but GitHub does not provide shell access." >&2
+    exit 1 ;;
+  *" git@github.com git-receive-pack 'acme/app.git' ")
+    exec git receive-pack "$HOME/remote.git" ;;
+esac
+exit 97
+`
+	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte(ssh), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if code := cmdArm(append([]string{"-C", dir, "--for", "4h"}, more...)); code != 0 {
 		t.Fatal("arm failed")
 	}
-	g, err := loadGrant(mustRepo(t, dir))
-	if err != nil || g == nil {
-		t.Fatalf("no grant: %v", err)
+	r := mustRepo(t, dir)
+	grant, err := loadGrant(r)
+	if err != nil || grant == nil {
+		t.Fatalf("load grant: %v", err)
 	}
-	if time.Until(g.ExpiresAt) < 3*time.Hour {
-		t.Fatalf("grant window wrong: %v", g.ExpiresAt)
-	}
-
-	// From here on the prompt is impossible: any gate call fails the test.
 	approvalGate = func(string, time.Duration) (*Approval, error) {
 		return nil, errors.New("prompt unreachable")
 	}
-	mustOn(t, dir, "--for", "1h")
+	return r, grant
+}
 
-	r := mustRepo(t, dir)
-	st, err := loadState(r.StatePath())
-	if err != nil || st == nil {
+func grantOnArgs(r *Repo, more ...string) []string {
+	return append([]string{"-C", r.Root, "--scope", "deploy", "--strategy", "ssh"}, more...)
+}
+
+func checkGrantRefusal(t *testing.T, r *Repo, args ...string) {
+	t.Helper()
+	if code := cmdOn(grantOnArgs(r, args...), false); code != 1 {
+		t.Fatalf("on exit = %d, want refusal", code)
+	}
+	if got := statusWord(t, r.Root); got != "present" {
+		t.Fatalf("status = %s, want present", got)
+	}
+	if _, ok := localCfg(t, r.Root, "core.sshCommand"); ok {
+		t.Fatal("refusal changed the repository's SSH command")
+	}
+}
+
+// The stored-approval journey must activate without the live prompt, cap the
+// deadline, sign and push through normal Git, and keep shared trust unchanged.
+func TestArmThenOnWithoutPrompt(t *testing.T) {
+	r, grant := grantFixture(t, "--sign")
+	shared := os.Getenv("HOME") + "/.config/git/allowed_signers"
+	if err := os.MkdirAll(filepath.Dir(shared), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if st.ApprovedMethod != "grant" {
-		t.Fatalf("approval method = %q, want grant", st.ApprovedMethod)
+	pub := readOrEmpty(filepath.Join(os.Getenv("HOME"), "guard.pub"))
+	original := "test@example.com " + pub
+	if err := os.WriteFile(shared, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if st.ApprovedWith != g.Fingerprint || st.ApprovedAt.IsZero() {
-		t.Fatalf("grant approval not recorded: %+v", st)
+	var terms struct {
+		ExpiresAt time.Time
 	}
-
-	if code := cmdOff([]string{"-C", dir}); code != 0 {
-		t.Fatal("off failed")
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(grant.Payload, "agm-grant\n")), &terms); err != nil {
+		t.Fatal(err)
 	}
-	if again, _ := loadGrant(r); again == nil {
-		t.Fatal("off removed the grant, so a remote re-on would need a prompt")
+	for _, bounds := range [][]string{{}, {"--for", "12h"}} {
+		args := append([]string{"--sign"}, bounds...)
+		if code := cmdOn(grantOnArgs(r, args...), false); code != 0 {
+			t.Fatal("valid grant did not activate")
+		}
+		st, err := loadState(r.StatePath())
+		if err != nil || st == nil || st.ExpiresAt == nil || !st.ExpiresAt.Equal(terms.ExpiresAt) || st.ApprovedMethod != "grant" {
+			t.Fatalf("expected grant state capped at %s: %+v, %v", terms.ExpiresAt, st, err)
+		}
+		if code := cmdOff([]string{"-C", r.Root}); code != 0 {
+			t.Fatal("off failed")
+		}
+	}
+	started := time.Now()
+	if code := cmdOn(grantOnArgs(r, "--sign", "--for", "1h"), false); code != 0 {
+		t.Fatal("shorter activation failed")
+	}
+	st, err := loadState(r.StatePath())
+	if err != nil || st == nil || st.ExpiresAt == nil || st.ExpiresAt.Before(started.Add(time.Hour)) || st.ExpiresAt.After(time.Now().Add(time.Hour)) {
+		t.Fatalf("expected a one-hour activation: %+v, %v", st, err)
+	}
+	if out, err := gitEnv(t, r.Root, "commit", "-S", "--allow-empty", "-m", "Verify scoped signing"); err != nil {
+		t.Fatal(out, err)
+	}
+	if out, err := gitEnv(t, r.Root, "verify-commit", "HEAD"); err != nil || !strings.Contains(out, `Good "git" signature for test@example.com`) {
+		t.Fatalf("verify-commit: %s %v", out, err)
+	} else {
+		t.Logf("verify-commit: %s", strings.TrimSpace(out))
+	}
+	if out, err := gitEnv(t, r.Root, "push", "--dry-run", "origin", "HEAD:main"); err != nil || !strings.Contains(out, "HEAD -> main") {
+		t.Fatalf("push dry-run: %s %v", out, err)
+	} else {
+		t.Logf("push dry-run: %s", strings.TrimSpace(out))
+	}
+	if out, err := gitEnv(t, r.Root, "push", "--dry-run", "git@github.com:acme/other.git", "HEAD:main"); err == nil || !strings.Contains(out, "grant only allows Git SSH fetch and push") {
+		t.Fatalf("unapproved push destination: %s %v", out, err)
+	} else {
+		t.Logf("unapproved push destination: %s", strings.SplitN(out, "\n", 2)[0])
+	}
+	if got := readOrEmpty(shared); got != original {
+		t.Fatal("deploy key changed the shared verifier")
 	}
 }
 
 func TestGrantTamperingIsRejected(t *testing.T) {
-	cases := map[string]func(g *Grant){
-		"expiry rewritten": func(g *Grant) {
-			// rewriting the signed text is the only way to extend a window
-			future := time.Now().Add(100 * time.Hour).UTC().Format(time.RFC3339)
-			g.Payload = regexp.MustCompile(`expires=[^\n]*`).ReplaceAllString(g.Payload, "expires="+future)
-			g.ExpiresAt = time.Now().Add(100 * time.Hour)
-		},
-		"payload swapped":  func(g *Grant) { g.Payload = strings.Replace(g.Payload, "v=1", "v=2", 1) },
-		"signature broken": func(g *Grant) { g.Signature = strings.Replace(g.Signature, "AAAA", "BBBB", 1) },
-	}
-	for name, tamper := range cases {
-		t.Run(name, func(t *testing.T) {
-			home := sandbox(t)
-			dir := initRepo(t)
-			configureTestSigner(t, home)
-			if code := cmdSetup([]string{"--no-github", "--no-verify"}); code != 0 {
-				t.Fatal("setup failed")
-			}
-			if code := cmdArm([]string{"-C", dir, "--for", "4h"}); code != 0 {
-				t.Fatal("arm failed")
-			}
-			r := mustRepo(t, dir)
-			g, _ := loadGrant(r)
-			tamper(g)
-			if err := saveGrant(r, g); err != nil {
+	for label, change := range map[string]func(*testing.T, *Grant){
+		"signed expiry changed": func(t *testing.T, g *Grant) {
+			var terms grantTerms
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(g.Payload, "agm-grant\n")), &terms); err != nil {
 				t.Fatal(err)
 			}
-
-			approvalGate = func(string, time.Duration) (*Approval, error) {
-				return nil, errors.New("prompt unreachable")
+			terms.ExpiresAt = terms.ExpiresAt.Add(time.Hour)
+			payload, err := terms.payload()
+			if err != nil {
+				t.Fatal(err)
 			}
-			if code := cmdOn([]string{"-C", dir}, false); code == 0 {
-				t.Fatal("tampered grant was accepted")
+			g.Payload = payload
+		},
+		"signature missing": func(_ *testing.T, g *Grant) { g.Signature = "" },
+		"legacy format":     func(_ *testing.T, g *Grant) { g.Payload = "agm-grant\nv=1\n" },
+	} {
+		t.Run(label, func(t *testing.T) {
+			r, grant := grantFixture(t)
+			change(t, grant)
+			if err := saveGrant(r, grant); err != nil {
+				t.Fatal(err)
 			}
-			if got := statusWord(t, dir); got != "present" {
-				t.Fatalf("status = %s", got)
-			}
+			checkGrantRefusal(t, r)
 		})
 	}
 }
 
-// TestGrantDisplayFieldIsIgnored: only the signed payload sets the window.
-func TestGrantDisplayFieldIsIgnored(t *testing.T) {
-	home := sandbox(t)
-	dir := initRepo(t)
-	configureTestSigner(t, home)
-	if code := cmdSetup([]string{"--no-github", "--no-verify"}); code != 0 {
-		t.Fatal("setup failed")
-	}
-	if code := cmdArm([]string{"-C", dir, "--for", "2h"}); code != 0 {
-		t.Fatal("arm failed")
-	}
-	r := mustRepo(t, dir)
-	g, _ := loadGrant(r)
-	g.ExpiresAt = time.Now().Add(1000 * time.Hour)
-	if err := saveGrant(r, g); err != nil {
-		t.Fatal(err)
-	}
-	loaded, err := loadGrant(r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if time.Until(loaded.ExpiresAt) > 3*time.Hour {
-		t.Fatalf("signed expiry was overridden by the json field: %v", loaded.ExpiresAt)
+// The follow-up requires current, independent signer trust at activation.
+func TestGrantRequiresTrustedSigner(t *testing.T) {
+	r, _ := grantFixture(t)
+	for _, change := range []string{"rotate", "remove"} {
+		t.Run(change, func(t *testing.T) {
+			var args []string
+			if change == "rotate" {
+				key := defaultGlobal().RepoKeyPath("acme/app") + ".pub"
+				args = []string{"user.signingkey", key}
+			} else {
+				args = []string{"--unset", "user.signingkey"}
+			}
+			if out, err := gitEnv(t, r.Root, append([]string{"config", "--global"}, args...)...); err != nil {
+				t.Fatal(out, err)
+			}
+			checkGrantRefusal(t, r)
+		})
 	}
 }
 
-func TestGrantIsRepoBound(t *testing.T) {
-	home := sandbox(t)
-	src := initRepo(t)
-	configureTestSigner(t, home)
-	if code := cmdSetup([]string{"--no-github", "--no-verify"}); code != 0 {
-		t.Fatal("setup failed")
-	}
-	if code := cmdArm([]string{"-C", src, "--for", "4h"}); code != 0 {
-		t.Fatal("arm failed")
-	}
-	other := initRepo(t)
-	// an agent copying the grant to another repo must not gain access
-	b, err := os.ReadFile(grantPath(mustRepo(t, src)))
+func TestGrantDisplayFieldIsIgnored(t *testing.T) {
+	r, grant := grantFixture(t)
+	b, err := json.Marshal(map[string]any{
+		"payload": grant.Payload, "signature": grant.Signature,
+		"expiresAt": time.Now().Add(time.Hour * 1000),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	rOther := mustRepo(t, other)
-	if err := os.MkdirAll(rOther.Dir(), 0o700); err != nil {
+	if err := os.WriteFile(grantPath(r), b, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(grantPath(rOther), b, 0o600); err != nil {
-		t.Fatal(err)
+	if code := cmdOn(grantOnArgs(r), false); code != 0 {
+		t.Fatal("grant did not activate")
 	}
+	st, err := loadState(r.StatePath())
+	if err != nil || st == nil || st.ExpiresAt == nil || time.Until(*st.ExpiresAt) > 4*time.Hour {
+		t.Fatalf("unsigned expiry extended activation: %+v, %v", st, err)
+	}
+}
 
-	approvalGate = func(string, time.Duration) (*Approval, error) {
-		return nil, errors.New("prompt unreachable")
-	}
-	if code := cmdOn([]string{"-C", other}, false); code == 0 {
-		t.Fatal("grant from another repo was accepted")
-	}
+// A valid signature does not authorize a different Git common directory or
+// a different repository behind the original checkout's remotes.
+func TestGrantIsRepoBound(t *testing.T) {
+	r, grant := grantFixture(t)
+	t.Run("different checkout", func(t *testing.T) {
+		other := mustRepo(t, initRepo(t))
+		if out, err := gitEnv(t, other.Root, "remote", "add", "origin", "git@github.com:acme/app.git"); err != nil {
+			t.Fatal(out, err)
+		}
+		if err := saveGrant(other, grant); err != nil {
+			t.Fatal(err)
+		}
+		checkGrantRefusal(t, other)
+	})
+	t.Run("different repository", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"remote", "set-url", "origin", "https://github.com/acme/other.git"},
+			{"remote", "set-url", "--push", "origin", "git@github.com:acme/other.git"},
+		} {
+			if out, err := gitEnv(t, r.Root, args...); err != nil {
+				t.Fatal(out, err)
+			}
+		}
+		checkGrantRefusal(t, r)
+	})
 }
 
 func TestDisarmRevokesGrant(t *testing.T) {
-	home := sandbox(t)
-	dir := initRepo(t)
-	configureTestSigner(t, home)
-	if code := cmdSetup([]string{"--no-github", "--no-verify"}); code != 0 {
-		t.Fatal("setup failed")
+	r, _ := grantFixture(t)
+	if code := cmdOn(grantOnArgs(r), false); code != 0 {
+		t.Fatal("grant did not activate")
 	}
-	if code := cmdArm([]string{"-C", dir, "--for", "4h"}); code != 0 {
-		t.Fatal("arm failed")
-	}
-	if code := cmdDisarm([]string{"-C", dir}); code != 0 {
+	if code := cmdDisarm([]string{"-C", r.Root}); code != 0 {
 		t.Fatal("disarm failed")
 	}
-	approvalGate = func(string, time.Duration) (*Approval, error) {
-		return nil, errors.New("prompt unreachable")
+	if out, err := gitEnv(t, r.Root, "push", "--dry-run", "origin", "HEAD:main"); err == nil || !strings.Contains(out, "grant no longer usable (no grant)") {
+		t.Fatalf("push after disarm: %s %v", out, err)
+	} else {
+		t.Logf("push after disarm: %s", strings.SplitN(out, "\n", 2)[0])
 	}
-	if code := cmdOn([]string{"-C", dir}, false); code == 0 {
-		t.Fatal("disarmed repo still activated")
+	if code := cmdOff([]string{"-C", r.Root}); code != 0 {
+		t.Fatal("off failed")
+	}
+	checkGrantRefusal(t, r)
+}
+
+// The stored grant cannot be reused for a different operation, credential
+// class or transport, a changed push route, or an unbounded activation.
+func TestGrantRefusesBroaderActivation(t *testing.T) {
+	r, _ := grantFixture(t)
+	account := defaultGlobal().AbsKeyPath()
+	if out, err := exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", account).CombinedOutput(); err != nil {
+		t.Fatal(string(out), err)
+	}
+	for _, args := range [][]string{{"--sign"}, {"--scope", "account"}, {"--strategy", "https"}, {"--forever"}, {"--new-key"}} {
+		t.Run(args[0], func(t *testing.T) { checkGrantRefusal(t, r, args...) })
+	}
+	if out, err := gitEnv(t, r.Root, "remote", "set-url", "--add", "--push", "origin", "git@github.com:acme/other.git"); err != nil {
+		t.Fatal(out, err)
+	}
+	checkGrantRefusal(t, r)
+}
+
+func TestGrantRefusesAccountKeyRegistration(t *testing.T) {
+	r, _ := grantFixture(t)
+	t.Setenv("AGM_TEST_KEY_OWNER", "acme")
+	checkGrantRefusal(t, r)
+}
+
+func TestGrantExpiryIsExclusive(t *testing.T) {
+	r, grant := grantFixture(t)
+	var terms struct{ ExpiresAt time.Time }
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(grant.Payload, "agm-grant\n")), &terms); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := grant.verified(terms.ExpiresAt.Add(-time.Nanosecond), r); err != nil {
+		t.Fatalf("grant refused before deadline: %v", err)
+	}
+	if _, err := grant.verified(terms.ExpiresAt, r); err == nil {
+		t.Fatal("grant remained usable at the signed deadline")
 	}
 }
 

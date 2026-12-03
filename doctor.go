@@ -135,10 +135,10 @@ func cmdDoctor(args []string) int {
 		case g == nil:
 			add("arm grant", true, "not armed (agm on needs a 1Password prompt)")
 		default:
-			if err := g.usable(time.Now(), r.Root); err != nil {
+			if terms, err := g.verified(time.Now(), r); err != nil {
 				addw("arm grant", err.Error())
 			} else {
-				add("arm grant", true, "armed until "+g.ExpiresAt.Local().Format("Mon 15:04")+" via "+g.Fingerprint)
+				add("arm grant", true, "armed until "+terms.ExpiresAt.Local().Format("Mon 15:04")+" for github.com/"+terms.Repository)
 			}
 		}
 	}

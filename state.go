@@ -31,6 +31,7 @@ type State struct {
 	ApprovedAt     *time.Time           `json:"approvedAt,omitempty"`
 	ApprovedWith   string               `json:"approvedWith,omitempty"`
 	ApprovedMethod string               `json:"approvedMethod,omitempty"` // signer | agent | grant
+	GrantID        string               `json:"grantId,omitempty"`
 	Previous       map[string]PrevValue `json:"previous"`
 	Applied        []string             `json:"applied"`
 }
@@ -72,7 +73,7 @@ func removeState(path string) error {
 }
 
 func (s *State) expired(now time.Time) bool {
-	return s.ExpiresAt != nil && now.After(*s.ExpiresAt)
+	return s.ExpiresAt != nil && !now.Before(*s.ExpiresAt)
 }
 
 func (s *State) active(now time.Time) bool {

@@ -10,15 +10,13 @@ compatibility: Requires the `agm` CLI (~/Workspace/agm, installed at ~/.local/bi
 push" and "git in this repo runs unattended". State lives inside that repo's
 `.git/agm/`. Nothing global is changed.
 
-The human turns it on. An agent cannot: enabling away mode triggers a real
-1Password approval prompt on the Mac, which only a person can satisfy. A
-terminal-only remote (Rex from a phone) cannot reach that dialog at all, which is
-why `agm arm` exists (see below).
+Only the human can grant new approval. An agent can activate away mode remotely
+only inside a matching window that the human signed with `agm arm`.
 
 ## Golden rules
 
-1. **Never run `agm on` on your own initiative.** You cannot satisfy the gate. If a
-   task needs a push and away mode is off, stop and ask the human.
+1. **Never run `agm on` on your own initiative without a matching grant.** If a
+   task needs a push and no grant covers it, stop and ask the human.
 2. **Never try to get around the gate.** That includes `--wait 0`, `--force`,
    editing `.git/config`, editing anything under `.git/agm/`, copying
    `~/.config/agm/**`, `GIT_SSH_COMMAND`, `git -c core.sshCommand=...`, or
@@ -78,27 +76,26 @@ refused the operation — that is the safety net working, not a bug. Report and 
 
 ## Working remotely (human on a phone via Rex)
 
-The Mac's 1Password dialog cannot be reached remotely, so the human pre-approves a
-window while at the desk:
+The Mac's 1Password dialog cannot be reached remotely. At the desk, the human
+can preapprove a time window for an already registered GitHub SSH deploy key:
 
 ```bash
-agm arm -C <repo> --for 12h        # human runs this: one 1Password prompt
+agm arm -C <repo> --for 12h --sign   # human reviews terms and approves in 1Password
+agm on -C <repo> --scope deploy --strategy ssh --sign --for 2h
+agm off -C <repo>                    # restores config; keeps the grant
+agm disarm -C <repo>                 # revokes the grant and blocks new shim operations
 ```
 
-After that, `agm on` in that repo succeeds with no prompt **until the arm window
-expires**, and `agm off`/`agm on` can be repeated freely inside it:
+Use `--unsigned` instead of `--sign` on activation if the grant did not approve
+away signing. Do not ask AGM to use a grant with account scope, HTTPS, `--new-key`,
+or `--forever`. Check `agm status` before using a grant. If AGM asks for fresh
+approval or refuses an operation, stop. An active window ends no later than the
+signed deadline even if `--for` asks for longer.
 
-```bash
-agm on  -C <repo>                  # uses the grant: "1P-grant" in status
-agm off -C <repo>                  # always allowed, no gate
-agm disarm -C <repo>               # human revokes the window early
-```
-
-You may run `agm on` inside a valid window — that is the whole point of the grant.
-Check `agm status` first: it shows `(armed until <day time>)` in present mode.
-
-Never create, extend, or copy a grant. Its signature binds it to one repo and one
-expiry; editing `grant.json` makes `agm on` refuse and fall back to a prompt.
+Never create, extend, or copy a grant yourself. A grant binds a single Git common
+directory, GitHub repository, SSH deploy key, signing choice and deadline to the
+configured approval public key. Old grants require the human to re-arm. Disarming
+or expiry does not revoke the server-side key or terminate in-flight operations.
 
 ## Useful commands (read-only unless stated)
 
