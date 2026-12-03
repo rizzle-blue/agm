@@ -20,6 +20,11 @@ import (
 
 // splitShimArgs separates agm's own flags from the argv meant for the real tool.
 func splitShimArgs(args []string) (statePath string, rest []string) {
+	statePath, _, rest = splitGeneratedShimArgs(args)
+	return statePath, rest
+}
+
+func splitGeneratedShimArgs(args []string) (statePath, generation string, rest []string) {
 	i := 0
 	for i < len(args) {
 		switch args[i] {
@@ -30,13 +35,20 @@ func splitShimArgs(args []string) (statePath string, rest []string) {
 				continue
 			}
 			i++
+		case "--generation":
+			if i+1 < len(args) {
+				generation = args[i+1]
+				i += 2
+				continue
+			}
+			i++
 		case "--":
-			return statePath, args[i+1:]
+			return statePath, generation, args[i+1:]
 		default:
-			return statePath, args[i:] // no more agm flags
+			return statePath, generation, args[i:] // no more agm flags
 		}
 	}
-	return statePath, nil
+	return statePath, generation, nil
 }
 
 // repoFromStatePath recovers the repo from <git-common-dir>/agm/state.json.
@@ -71,10 +83,27 @@ func allowAway(statePath, what string) (*State, *grantTerms, string) {
 	if st == nil || st.Mode != "away" {
 		return nil, nil, fmt.Sprintf("away mode is off for %s (%s blocked). Run `agm status`.", repoFromStatePath(statePath).Label(), what)
 	}
+	if st.Generation != "" && st.ExpiresAt == nil {
+		return nil, nil, "finite away state has no deadline; operation blocked"
+	}
 	now := time.Now()
 	if st.expired(now) {
-		return nil, nil, fmt.Sprintf("away mode for %s expired %s ago (%s blocked). Run `agm off` or `agm on --for ...` to renew.",
-			repoFromStatePath(statePath).Label(), humanDuration(-st.remaining(now)), what)
+		if st.Generation != "" {
+			if restored, err := restoreExpired(repoFromStatePath(statePath).CommonDir, st.Generation, now); err != nil {
+				return nil, nil, fmt.Sprintf("away mode expired; restoration pending (%v); %s blocked", err, what)
+			} else if restored {
+				return nil, nil, "away mode expired and Git settings were restored; rerun the Git command"
+			}
+			return nil, nil, "away mode changed while restoring; rerun the Git command"
+		}
+		restored, err := restoreExpiredLegacy(repoFromStatePath(statePath), st, now)
+		if err != nil {
+			return nil, nil, fmt.Sprintf("legacy away mode expired; restoration pending (%v); %s blocked", err, what)
+		}
+		if restored {
+			return nil, nil, "legacy away mode expired and Git settings were restored; rerun the Git command"
+		}
+		return nil, nil, "legacy away mode changed while restoring; rerun the Git command"
 	}
 	if st.ApprovedMethod != "grant" {
 		return st, nil, ""
@@ -110,10 +139,13 @@ func shimError(reason string) int {
 }
 
 func shimSSH(args []string) int {
-	statePath, rest := splitShimArgs(args)
+	statePath, generation, rest := splitGeneratedShimArgs(args)
 	st, terms, reason := allowAway(statePath, "ssh")
 	if reason != "" {
 		return shimError(reason)
+	}
+	if st.Generation != generation {
+		return shimError("stale SSH invocation; rerun the Git command")
 	}
 	if terms != nil {
 		var err error
@@ -145,9 +177,28 @@ func shimSSH(args []string) int {
 	r := repoFromStatePath(statePath)
 	audit(r, "ssh", append([]string{"ssh"}, rest...))
 
+	var lease *os.File
+	if generation != "" {
+		lease, err = lockLease(r.CommonDir)
+		if err != nil {
+			return shimError(err.Error())
+		}
+		current, _, reason := allowAway(statePath, "ssh")
+		if reason != "" || current == nil || current.Generation != generation || current.expired(time.Now()) {
+			unlockLease(lease)
+			return shimError("away lease changed or expired; rerun the Git command")
+		}
+	}
 	cmd := exec.Command(ssh, rest...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	if err := cmd.Run(); err != nil {
+	err = cmd.Start()
+	if lease != nil {
+		unlockLease(lease)
+	}
+	if err != nil {
+		return shimError(err.Error())
+	}
+	if err := cmd.Wait(); err != nil {
 		if code := exitCode(err); code >= 0 {
 			return code
 		}
@@ -166,10 +217,14 @@ func shimSign(args []string) int {
 		}
 	}
 
+	generation := signerGeneration(os.Args[0])
 	if isSignInvocation(rest) {
 		st, terms, reason := allowAway(statePath, "ssh signing")
 		if reason != "" {
 			return shimError(reason)
+		}
+		if st.Generation != generation {
+			return shimError("stale signing invocation; rerun the Git command")
 		}
 		if terms != nil {
 			key, _ := argValue(rest, "-f")
@@ -187,9 +242,28 @@ func shimSign(args []string) int {
 	if err != nil {
 		return shimError("ssh-keygen not found in PATH")
 	}
+	var lease *os.File
+	if isSignInvocation(rest) && generation != "" {
+		lease, err = lockLease(repoFromStatePath(statePath).CommonDir)
+		if err != nil {
+			return shimError(err.Error())
+		}
+		current, _, reason := allowAway(statePath, "ssh signing")
+		if reason != "" || current == nil || current.Generation != generation || current.expired(time.Now()) {
+			unlockLease(lease)
+			return shimError("away lease changed or expired; rerun the Git command")
+		}
+	}
 	cmd := exec.Command(keygen, rest...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	if err := cmd.Run(); err != nil {
+	err = cmd.Start()
+	if lease != nil {
+		unlockLease(lease)
+	}
+	if err != nil {
+		return shimError(err.Error())
+	}
+	if err := cmd.Wait(); err != nil {
 		if code := exitCode(err); code >= 0 {
 			return code
 		}

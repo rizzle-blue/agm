@@ -93,18 +93,15 @@ func gitRun(dir string, args ...string) (stdout, stderr string, err error) {
 
 // localValues reads the current value(s) of a repo-local config key.
 func (r *Repo) localValues(key string) (PrevValue, error) {
-	out, stderr, err := gitRun(r.Root, "config", "--local", "--get-all", key)
+	out, stderr, err := gitRun(r.Root, "config", "--null", "--local", "--get-all", key)
 	if err != nil {
 		if exitCode(err) == 1 {
 			return PrevValue{}, nil // not set
 		}
 		return PrevValue{}, fmt.Errorf("git config --get-all %s: %s", key, firstLine(stderr, err))
 	}
-	out = strings.TrimSuffix(out, "\n")
-	if out == "" {
-		return PrevValue{Set: true, Values: []string{""}}, nil
-	}
-	return PrevValue{Set: true, Values: strings.Split(out, "\n")}, nil
+	out = strings.TrimSuffix(out, "\x00")
+	return PrevValue{Set: true, Values: strings.Split(out, "\x00")}, nil
 }
 
 // writeConfig sets a key in the repo-local config, replacing any existing value.

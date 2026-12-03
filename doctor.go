@@ -151,10 +151,15 @@ func cmdDoctor(args []string) int {
 			add("repo state", false, serr.Error())
 		case st == nil || st.Mode != "away":
 			add("repo", true, bold(filepath.Base(r.Root))+" in present mode (1Password approval)")
+		case st.RecoveryPending:
+			addw("repo", bold(filepath.Base(r.Root))+" has a pending config recovery (run `agm off`)")
 		case st.expired(time.Now()):
 			addw("repo", bold(filepath.Base(r.Root))+" away mode expired "+humanDuration(-st.remaining(time.Now()))+" ago")
 		default:
 			add("repo", true, bold(filepath.Base(r.Root))+" away since "+st.CreatedAt.Format("2006-01-02 15:04"))
+			if st.ExpiresAt != nil {
+				add("repo expiry", true, "restores previous Git settings "+st.ExpiresAt.Local().Format("2006-01-02 15:04"))
+			}
 			if st.ApprovedAt != nil {
 				add("repo approval", true, "1Password approved "+st.ApprovedWith+" at "+st.ApprovedAt.Local().Format("15:04"))
 			}
@@ -163,8 +168,11 @@ func cmdDoctor(args []string) int {
 				keyPath = g.AbsKeyPath()
 			}
 			plan, perr := buildPlan(planOptions{
-				strategy: st.Strategy, statePath: r.StatePath(), keyPath: keyPath, sign: st.Sign, force: true,
+				strategy: st.Strategy, statePath: r.StatePath(), keyPath: keyPath, sign: st.Sign, force: true, finite: st.ExpiresAt != nil,
 			}, r)
+			if perr == nil && st.Generation != "" {
+				plan, perr = bindFinitePlanWith(plan, r.StatePath(), st.Generation, selfPath(), st.SignerPath)
+			}
 			if perr != nil {
 				add("repo config", false, perr.Error())
 			} else {

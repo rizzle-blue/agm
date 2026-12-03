@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // GlobalConfig is the machine-wide agm settings file (~/.config/agm/config.json).
@@ -122,16 +123,59 @@ func registryPath() (string, error) {
 	return filepath.Join(root, "registry.json"), nil
 }
 
-func loadRegistry() *registry {
+func readRegistry() (*registry, error) {
 	r := &registry{}
 	p, err := registryPath()
 	if err != nil {
-		return r
+		return nil, err
 	}
-	if b, err := os.ReadFile(p); err == nil {
-		_ = json.Unmarshal(b, r)
+	b, err := os.ReadFile(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return r, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(b, r); err != nil {
+		return nil, errors.New("corrupt registry: " + err.Error())
+	}
+	return r, nil
+}
+
+func loadRegistry() *registry {
+	r, err := readRegistry()
+	if err != nil {
+		return &registry{}
 	}
 	return r
+}
+
+func updateRegistry(update func(*registry)) error {
+	return withRegistryLock(func(r *registry) error {
+		update(r)
+		return r.save()
+	})
+}
+
+func withRegistryLock(action func(*registry) error) error {
+	root, err := configRoot()
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(root, "registry.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return err
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	r, err := readRegistry()
+	if err != nil {
+		return err
+	}
+	return action(r)
 }
 
 func (r *registry) save() error {
@@ -143,7 +187,30 @@ func (r *registry) save() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(p, append(b, '\n'), 0o600)
+	dir := filepath.Dir(p)
+	f, err := os.CreateTemp(dir, ".registry-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(append(b, '\n')); err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(f.Name(), p); err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 func (r *registry) put(repo, state string) {

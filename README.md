@@ -4,7 +4,7 @@ Per-repository switch between **"1Password asks before every commit / push"** an
 **"agents can commit and push unattended"**.
 
 ```bash
-agm on --for 2h     # approve once in 1Password → no prompts until you turn it off
+agm on --for 2h     # approve once; restore the previous settings after two hours
 agm off             # this repo: 1Password approval again
 agm status          # away | expired | present
 ```
@@ -103,8 +103,10 @@ Works for every host, keeps commits signed and GitHub-verified.
 
 **https** — rewrites `git@github.com:` to `https://github.com/` for this repo and
 uses `gh auth git-credential` (with an empty helper first, so a stale
-`osxkeychain` entry cannot win). No key on GitHub needed for pushing; signing
-still uses the away key when it exists, otherwise `commit.gpgsign=false`.
+`osxkeychain` entry cannot win). Finite activations route the helper through an
+expiry gate. Signing uses the away key when available; with a finite activation
+and no away key, the existing signing policy and signer are preserved. An
+unbounded HTTPS activation without an away key sets `commit.gpgsign=false`.
 Refuses if any remote is not GitHub unless `--force`.
 
 ## Approval gate
@@ -186,16 +188,26 @@ started, changes GitHub’s registration, or revokes the private key. Revoke the
 on GitHub for a server-side cutoff. A process running as the same OS user can still
 read the key or change trusted local configuration; AGM is not an OS sandbox.
 
-For fresh interactive approval, `--for` still sets an optional window; an explicit
-`--forever` requires that fresh approval when a grant is present.
+For finite activations, AGM installs a per-user macOS launch agent that checks
+registered leases and restores managed Git settings after the deadline. In an
+awake session it aims to restore within one minute; a login or wake catches up
+later. An expired SSH, signing or credential gate also attempts restoration if
+the agent has not run. Git may have already read the old settings, so retry the
+original command after this fallback. The agent does not wake the computer.
+
+A config conflict or lock failure leaves recovery pending and blocks new away
+operations. Resolve the conflict or release the lock, then run `agm off` to retry.
+Installation also reconciles registered legacy finite activations. For fresh
+interactive approval, `--for` sets an optional window; an explicit `--forever`
+requires fresh approval when a grant is present.
 
 ## Scope details
 
 - State, snapshot and audit log live in `<git-common-dir>/agm/` — inside `.git`,
   so they can never be committed, and linked worktrees share one mode.
 - Submodules have their own config, so they are not covered (documented, not a bug).
-- `agm off` restores by key, so it will also undo manual edits to those same keys
-  while away mode was on.
+- For finite activations, restoration changes only AGM-managed keys and refuses
+  to overwrite a managed value changed independently while away mode was on.
 
 ## Optional: show the mode in your prompt
 
