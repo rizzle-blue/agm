@@ -220,6 +220,21 @@ func cmdArm(args []string) int {
 		return 1
 	}
 	grant := &Grant{Payload: payload, Signature: sig}
+	lease, err := lockLease(r.CommonDir)
+	if err != nil {
+		errf("%v; no grant was written", err)
+		return 1
+	}
+	defer unlockLease(lease)
+	if existing, err := loadGrant(r); err != nil {
+		errf("%v; no grant was written", err)
+		return 1
+	} else if existing != nil && !*force {
+		if _, err := existing.verified(time.Now(), r); err == nil {
+			errf("another valid grant was published during approval; no grant was written")
+			return 1
+		}
+	}
 	verified, err := grant.verified(time.Now(), r)
 	if err != nil {
 		errf("%v; no grant was written", err)
@@ -251,6 +266,12 @@ func cmdDisarm(args []string) int {
 		errf("%v", err)
 		return 1
 	}
+	lease, err := lockLease(r.CommonDir)
+	if err != nil {
+		errf("%v", err)
+		return 1
+	}
+	defer unlockLease(lease)
 	if err := removeGrant(r); err != nil {
 		errf("%v", err)
 		return 1

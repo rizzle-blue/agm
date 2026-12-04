@@ -57,7 +57,11 @@ func sandbox(t *testing.T) string {
 	approvalGate = func(string, time.Duration) (*Approval, error) {
 		return &Approval{ApprovedWith: "SHA256:test", ApprovedAt: time.Now()}, nil
 	}
-	t.Cleanup(func() { approvalGate = prevGate })
+	// Never reach the real login domain: a test that exercises the scheduler
+	// installer supplies its own stand-in launchctl.
+	prevInstaller := schedulerInstaller
+	schedulerInstaller = func(string, string, string) error { return nil }
+	t.Cleanup(func() { approvalGate = prevGate; schedulerInstaller = prevInstaller })
 	return home
 }
 
@@ -244,8 +248,12 @@ func TestOnOffSSHRestoresOriginalConfig(t *testing.T) {
 	if got, _ := localCfg(t, dir, "commit.gpgsign"); got != "true" {
 		t.Fatalf("commit.gpgsign = %q", got)
 	}
-	if got, _ := localCfg(t, dir, "gpg.ssh.program"); got != selfPathOverride {
-		t.Fatalf("gpg.ssh.program = %q, want the agm binary %q", got, selfPathOverride)
+	// A finite activation points gpg.ssh.program at a generation-bearing
+	// launcher so a stale signer cannot outlive its lease.
+	if got, _ := localCfg(t, dir, "gpg.ssh.program"); got == "" || signerGeneration(got) == "" {
+		t.Fatalf("gpg.ssh.program = %q, want a generation-bound launcher", got)
+	} else if target, err := os.Readlink(got); err != nil || target != selfPathOverride {
+		t.Fatalf("gpg.ssh.program launcher target = %q, %v; want the agm binary %q", target, err, selfPathOverride)
 	}
 	if got, _ := localCfg(t, dir, "user.signingkey"); !strings.HasSuffix(got, ".pub") {
 		t.Fatalf("user.signingkey = %q", got)
@@ -502,20 +510,30 @@ func TestShimsRefuseExpiredAwayMode(t *testing.T) {
 	r, _ := openRepo(dir)
 	st, _ := loadState(r.StatePath())
 	past := time.Now().Add(-5 * time.Minute)
-	st.ExpiresAt = &past
-	if err := saveState(r.StatePath(), st); err != nil {
-		t.Fatal(err)
+	// Each shim gets its own expired lease: the first one restores the config
+	// and clears the state, which is the approved fallback behavior.
+	expire := func() {
+		if err := saveState(r.StatePath(), st); err != nil {
+			t.Fatal(err)
+		}
+		st, _ = loadState(r.StatePath())
+		st.ExpiresAt = &past
+		if err := saveState(r.StatePath(), st); err != nil {
+			t.Fatal(err)
+		}
 	}
+	expire()
 
 	if code, msg := captureShim(t, func() int {
 		return shimSSH([]string{"--state", r.StatePath(), "--", "-T", "git@example.com"})
-	}); code == 0 || !strings.Contains(msg, "expired") {
-		t.Fatalf("ssh shim did not refuse: code=%d msg=%q", code, msg)
+	}); code == 0 || !strings.Contains(msg, "expired") || !strings.Contains(msg, "rerun") {
+		t.Fatalf("ssh shim did not refuse and offer a rerun: code=%d msg=%q", code, msg)
 	}
+	expire()
 	if code, msg := captureShim(t, func() int {
 		return shimSign([]string{"--state", r.StatePath(), "--", "-Y", "sign", "-n", "git", "-f", g7(t).AbsKeyPath()})
-	}); code == 0 || !strings.Contains(msg, "expired") {
-		t.Fatalf("sign shim did not refuse: code=%d msg=%q", code, msg)
+	}); code == 0 || !strings.Contains(msg, "expired") || !strings.Contains(msg, "rerun") {
+		t.Fatalf("sign shim did not refuse and offer a rerun: code=%d msg=%q", code, msg)
 	}
 }
 

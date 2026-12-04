@@ -42,6 +42,12 @@ func run(argv []string) int {
 		return shimSSH(args)
 	case "__sign-shim":
 		return shimSign(args)
+	case "__reconcile":
+		return cmdReconcile()
+	case "__install-expiry":
+		return cmdInstallExpiry()
+	case "__credential-shim":
+		return credentialShim(args)
 	case "version", "-v", "--version":
 		fmt.Println("agm " + version)
 		return 0
@@ -65,8 +71,10 @@ func usage(w *os.File) {
 
   agm on       [-C dir] [--for 2h] [--scope account|deploy] [--sign|--unsigned]
                [--strategy ssh|https] [--force] [--wait 2m]
-               1Password-approved switch to no-prompt commits/pushes
-  agm off      [-C dir]     restore the repo's original git config
+               1Password-approved switch to no-prompt commits/pushes;
+               with --for, the previous Git settings return at the deadline
+  agm off      [-C dir]     restore the repo's original git config (also retries
+               a pending automatic restoration)
   agm arm      [-C dir] [--for 8h] [--sign] [--force]
                1Password-approve a bounded window for one GitHub SSH deploy
                key, with optional commit signing, for later remote activation

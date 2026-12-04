@@ -44,8 +44,10 @@ agm status --json     # repo, mode, strategy, scope, sign, expiresAt, keyPath
 Run it with `-C <repo>` when the shell cwd is not the repo you are working in.
 
 - `away` → commits and pushes in this repo need no approval. Proceed.
-- `expired` → the window closed. Pushes and `git commit -S` now fail on purpose.
-  Stop and report; do not retry in a loop.
+- `expired` → the window closed. AGM restores the repository's previous Git
+  settings at the deadline. One blocked operation may finish the restore and
+  then ask you to rerun the Git command; rerun it once. If it says restoration
+  is pending, report the message and stop; do not retry in a loop.
 - `present` → 1Password gates this repo. `git commit -S` and `git push` will hang
   or fail until a person approves on the Mac.
 
@@ -71,8 +73,10 @@ agm on -C <repo> --wait 90s        # add --scope deploy to keep the key repo-sco
 If it prints `no 1Password approval within ...` or `1Password did not approve`,
 nothing was written. Report that and stop.
 
-If it prints `away mode ... expired`, or `away mode is off for ...`, the shim
-refused the operation — that is the safety net working, not a bug. Report and ask.
+If it prints `away mode ... expired`, `legacy away mode expired`, or
+`away mode is off for ...`, the shim refused the operation — that is the safety
+net working, not a bug. When the message asks you to rerun the command because
+AGM restored the settings, do it once; otherwise report and ask.
 
 ## Working remotely (human on a phone via Rex)
 

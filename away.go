@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -28,15 +29,13 @@ type planOptions struct {
 	keyPath   string // absolute path to the away private key
 	sign      bool   // sign commits with the away key
 	force     bool
+	finite    bool
 }
 
 // buildPlan computes the repo-local config for a strategy. Nothing global is
 // ever written: a plan only touches <git-common-dir>/config, i.e. this project.
 func buildPlan(o planOptions, r *Repo) ([]cfgWrite, error) {
 	strategy, keyPath := o.strategy, o.keyPath
-	if strings.ContainsAny(selfPath(), " \t") {
-		return nil, fmt.Errorf("agm is installed at a path with spaces (%s); git cannot exec gpg.ssh.program there, so move the binary to e.g. ~/.local/bin/agm", selfPath())
-	}
 	switch strategy {
 	case "ssh":
 		if _, err := os.Stat(keyPath); err != nil {
@@ -70,7 +69,7 @@ func buildPlan(o planOptions, r *Repo) ([]cfgWrite, error) {
 			// Signing never needs the network, so the away key keeps commits
 			// signed (and GitHub-verified) without an approval prompt.
 			plan = append(plan, sharedSigningWrites(keyPath)...)
-		} else {
+		} else if !o.finite {
 			plan = append(plan, cfgWrite{Key: "commit.gpgsign", Values: []string{"false"}})
 		}
 		return plan, nil
@@ -94,10 +93,6 @@ func sharedSigningWrites(keyPath string) []cfgWrite {
 
 // The shim applies the expiry to signing while still allowing verification.
 func signingWrites(keyPath, allowed string) []cfgWrite {
-	// git exec's gpg.ssh.program as a single literal path (it does not split the
-	// value like core.sshCommand), so the binary must live somewhere without
-	// spaces. buildPlan rejects spacey paths before anything is written.
-	//
 	// gpg.format and allowedSignersFile are set here so away commits verify on a
 	// machine whose global git config was never set up for ssh signing.
 	return []cfgWrite{
@@ -160,6 +155,22 @@ func cmdOn(args []string, toggle bool) int {
 	if err != nil {
 		errf("%v", err)
 		return 1
+	}
+	if st != nil && st.Mode == "away" && st.Generation == "" && st.ExpiresAt != nil && (!*forever || *forDur != "") {
+		if st.expired(now) {
+			_, err = restoreExpiredLegacy(r, st, now)
+		} else {
+			err = migrateActiveLegacy(r, st, true)
+		}
+		if err != nil {
+			errf("legacy migration pending: %v", err)
+			return 1
+		}
+		st, err = loadState(r.StatePath())
+		if err != nil {
+			errf("%v", err)
+			return 1
+		}
 	}
 
 	if toggle && st.active(now) {
@@ -224,10 +235,6 @@ func cmdOn(args []string, toggle bool) int {
 					errf("approved deploy key is missing or changed; re-arm after checking the key")
 					return 1
 				}
-				if strings.ContainsAny(selfPath(), " \t") {
-					errf("agm must be installed at a path without spaces")
-					return 1
-				}
 				if err := requireRegisteredGrantKey(keyPath, terms.Repository); err != nil {
 					errf("%v", err)
 					return 1
@@ -271,7 +278,8 @@ func cmdOn(args []string, toggle bool) int {
 			}
 			keyPath = repoKeyPath(g, slug)
 		}
-		opts := planOptions{strategy: strat, statePath: r.StatePath(), keyPath: keyPath, sign: sign, force: *force}
+		finite := expiresAt != nil || !*forever && st != nil && st.ExpiresAt != nil
+		opts := planOptions{strategy: strat, statePath: r.StatePath(), keyPath: keyPath, sign: sign, force: *force, finite: finite}
 		if scope == "account" {
 			if plan, err = buildPlan(opts, r); err != nil {
 				errf("%v", err)
@@ -307,6 +315,30 @@ func cmdOn(args []string, toggle bool) int {
 				return 1
 			}
 		}
+	}
+
+	effectiveExpiry := expiresAt
+	if effectiveExpiry == nil && !*forever && st != nil {
+		effectiveExpiry = st.ExpiresAt
+	}
+	if effectiveExpiry != nil {
+		created := now
+		if st != nil && st.Mode == "away" && !st.CreatedAt.IsZero() {
+			created = st.CreatedAt
+		}
+		next := &State{
+			Version: stateVersion, Mode: "away", Strategy: strat, RepoRoot: r.Root,
+			CreatedAt: created, ExpiresAt: effectiveExpiry, KeyPath: keyPath,
+			Scope: scope, Sign: sign, ApprovedAt: &apr.ApprovedAt,
+			ApprovedWith: apr.ApprovedWith, ApprovedMethod: apr.Method, GrantID: grantID,
+		}
+		return activateFinite(r, st, plan, next)
+	}
+	if st != nil && st.Mode == "away" && st.Generation != "" {
+		if doOff(r, st) != 0 {
+			return 1
+		}
+		st = nil
 	}
 
 	// Keep the original snapshot across re-runs so "off" always restores the
@@ -382,9 +414,7 @@ func cmdOn(args []string, toggle bool) int {
 		return 1
 	}
 
-	reg := loadRegistry()
-	reg.put(r.Root, r.StatePath())
-	_ = reg.save()
+	_ = updateRegistry(func(reg *registry) { reg.put(r.Root, r.StatePath()) })
 
 	printStatus(r, newState, now)
 	if newState.ExpiresAt != nil {
@@ -422,8 +452,43 @@ func cmdOff(args []string) int {
 }
 
 func doOff(r *Repo, st *State) int {
+	lease, err := lockLease(r.CommonDir)
+	if err != nil {
+		errf("%v", err)
+		return 1
+	}
+	// Registry writes take their own lock; release this one first so the two
+	// lock orders never meet.
+	holdLease := true
+	defer func() {
+		if holdLease {
+			unlockLease(lease)
+		}
+	}()
+	current, err := loadState(r.StatePath())
+	if err != nil {
+		errf("%v", err)
+		return 1
+	}
+	if !reflect.DeepEqual(st, current) {
+		errf("away state changed; retry `agm off`")
+		return 1
+	}
+	st = current
 	if st == nil || st.Mode != "away" {
 		infof("%s %s is already in 1Password approval mode", dim("○"), bold(filepath.Base(r.Root)))
+		return 0
+	}
+
+	if st.Generation != "" {
+		if err := restoreJournalLocked(r.CommonDir, st); err != nil {
+			errf("restore pending: %v", err)
+			return 1
+		}
+		holdLease = false
+		unlockLease(lease)
+		_ = updateRegistry(func(reg *registry) { reg.drop(r.StatePath()) })
+		infof("%s %s restored: %s", green("●"), bold(filepath.Base(r.Root)), dim("1Password approval required again"))
 		return 0
 	}
 
@@ -443,9 +508,9 @@ func doOff(r *Repo, st *State) int {
 		errf("cannot remove state: %v", err)
 		return 1
 	}
-	reg := loadRegistry()
-	reg.drop(r.StatePath())
-	_ = reg.save()
+	holdLease = false
+	unlockLease(lease)
+	_ = updateRegistry(func(reg *registry) { reg.drop(r.StatePath()) })
 
 	infof("%s %s restored: %s", green("●"), bold(filepath.Base(r.Root)), dim("1Password approval required again"))
 	return 0
@@ -459,7 +524,11 @@ func printStatus(r *Repo, st *State, now time.Time) {
 	if st != nil && st.Mode == "away" {
 		if st.expired(now) {
 			state = yellow("expired")
-			extra = fmt.Sprintf("expired %s ago", humanDuration(-st.remaining(now)))
+			if st.RecoveryPending {
+				extra = "restoration pending"
+			} else {
+				extra = fmt.Sprintf("expired %s ago", humanDuration(-st.remaining(now)))
+			}
 		} else if st.ExpiresAt != nil {
 			state = green("away")
 			extra = "expires in " + humanDuration(st.remaining(now))
@@ -592,7 +661,16 @@ func cmdList(args []string) int {
 		rows = append(rows, row{Repo: st.RepoRoot, Mode: mode, Strategy: st.Strategy, ExpiresAt: st.ExpiresAt})
 	}
 	if len(pruned.Repos) != len(reg.Repos) {
-		_ = pruned.save()
+		_ = updateRegistry(func(latest *registry) {
+			var keep []registryEntry
+			for _, entry := range latest.Repos {
+				st, err := loadState(entry.State)
+				if err != nil || st != nil && st.Mode == "away" {
+					keep = append(keep, entry)
+				}
+			}
+			latest.Repos = keep
+		})
 	}
 
 	if *asJSON {

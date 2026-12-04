@@ -20,6 +20,7 @@ fmt:
 install: build
 	install -d $(PREFIX)/bin
 	install -m 0755 $(BIN) $(PREFIX)/bin/$(BIN)
+	$(PREFIX)/bin/$(BIN) __install-expiry
 	@echo "installed $(PREFIX)/bin/$(BIN)"
 
 install-skill:
